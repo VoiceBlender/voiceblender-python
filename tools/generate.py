@@ -13,6 +13,7 @@ but as Python::
     _webrtc.py    — async methods bound onto Client / Leg under the "WebRTC" tag
     _trunks.py    — async methods bound onto Client under the "SIP Trunks" tag
     _registrations.py — Client methods under the "SIP Registrations" tag
+    _instance.py  — Client methods under the "Instance" tag (/drain)
     _vsi.py       — async VSI command methods bound onto EventStream
 
 The generator is **incremental across milestones**: each ``gen_*`` function may
@@ -46,31 +47,77 @@ from ruamel.yaml import YAML
 # for properties, paths, x-webhooks, and operations.
 
 
+class GenerationError(Exception):
+    """The spec holds something the generator cannot map faithfully.
+
+    Raised instead of skipping it: a silent skip drops an event, method or
+    field type from the SDK without anyone noticing.
+    """
+
+
+# Locations of schemas with no single Python type, filled by load_yaml.
+UNSUPPORTED_SCHEMAS: list[str] = []
+
+
 def load_yaml(path: Path) -> dict[str, Any]:
     yaml = YAML(typ="safe")
     yaml.preserve_quotes = True
     with path.open("r", encoding="utf-8") as f:
         data = yaml.load(f)
     if not isinstance(data, dict):
-        raise ValueError(f"{path}: expected a mapping at the top level")
-    _normalize_nullable(data)
+        raise GenerationError(f"{path}: expected a mapping at the top level")
+    _normalize_nullable(data, path.name)
     return data
 
 
-def _normalize_nullable(node: Any) -> None:
-    """Rewrite OpenAPI 3.1 ``type: [T, "null"]`` as 3.0 ``type: T, nullable: true``."""
+def _is_null_schema(node: Any) -> bool:
+    return isinstance(node, dict) and node.get("type") == "null" and len(node) <= 2
+
+
+def _normalize_nullable(node: Any, where: str = "") -> None:
+    """Rewrite the OpenAPI 3.1 nullability forms as the 3.0 one.
+
+    - ``type: [T, "null"]`` → ``type: T, nullable: true``
+    - ``anyOf``/``oneOf: [X, {type: "null"}]`` → X with ``nullable: true``
+      (``$ref`` siblings are legal in 3.1, and ``py_type`` reads them)
+
+    Unions it cannot reduce to one type stay as they are, render as ``Any``,
+    and are listed in :data:`UNSUPPORTED_SCHEMAS`.
+    """
     if isinstance(node, dict):
         t = node.get("type")
-        if isinstance(t, list) and "null" in t:
+        if isinstance(t, list):
             rest = [x for x in t if x != "null"]
             if len(rest) == 1:
                 node["type"] = rest[0]
+                if "null" in t:
+                    node["nullable"] = True
+            elif not rest:
+                node["type"] = "null"
+            else:
+                UNSUPPORTED_SCHEMAS.append(f"{where}: type: {t}")
+        for key in ("anyOf", "oneOf"):
+            union = node.get(key)
+            if not isinstance(union, list):
+                continue
+            branches = [b for b in union if not _is_null_schema(b)]
+            nullable = len(branches) < len(union)
+            if len(branches) != 1:
+                UNSUPPORTED_SCHEMAS.append(f"{where}: {key} of {len(branches)} schemas")
+                continue
+            del node[key]
+            branch = dict(branches[0])
+            if "description" in node:
+                branch.pop("description", None)
+            for k, v in branch.items():
+                node.setdefault(k, v)
+            if nullable:
                 node["nullable"] = True
-        for v in node.values():
-            _normalize_nullable(v)
+        for k, v in node.items():
+            _normalize_nullable(v, f"{where}.{k}" if where else str(k))
     elif isinstance(node, list):
-        for v in node:
-            _normalize_nullable(v)
+        for i, v in enumerate(node):
+            _normalize_nullable(v, f"{where}[{i}]")
 
 
 # ── Naming helpers ────────────────────────────────────────────────────────────
@@ -210,11 +257,8 @@ TYPE_RENAMES: dict[str, str] = {
 }
 
 # schema → property → final Python attribute name (overrides the snake_case
-# default). Port of ``fieldNameOverrides`` (``main.go:314-316``); ``Leg.leg_id``
-# becomes ``Leg.id`` so the handle reads naturally.
-FIELD_NAME_OVERRIDES: dict[str, dict[str, str]] = {
-    "Leg": {"leg_id": "id"},
-}
+# default). Port of ``fieldNameOverrides``.
+FIELD_NAME_OVERRIDES: dict[str, dict[str, str]] = {}
 
 # schema → property → exact Python type annotation (string). Port of
 # ``fieldTypeOverrides`` (``main.go:319-352``). Tri-state booleans become
@@ -385,14 +429,25 @@ SKIP_OPERATIONS = {
     "pprofGoroutine",
 }
 
-# OpenAPI tag → output file. Port of ``tagFile`` (``main.go:1027-1031``).
+# OpenAPI tag → output file. Port of ``tagFile``. Every tag an operation
+# carries must be here or in IGNORED_TAGS; an unknown tag is an error, so a
+# new API area cannot silently miss the SDK.
 TAG_FILE: dict[str, str] = {
+    "Instance": "_instance.py",
     "Legs": "_legs.py",
     "Rooms": "_rooms.py",
     "WebRTC": "_webrtc.py",
     "SIP Trunks": "_trunks.py",
     "SIP Registrations": "_registrations.py",
 }
+
+# Tags whose operations deliberately get no generated method.
+IGNORED_TAGS: dict[str, str] = {
+    "Observability": "metrics, health and pprof are for operators, not SDK callers",
+}
+
+# Path Item keys holding an operation extract_operations does not read.
+UNMODELLED_METHODS = ("head", "options", "trace", "query")
 
 # AsyncAPI schemas are skipped in ``_vsi.py`` when the same class is already
 # declared from openapi.yaml or by hand — see ``_vsi_skip`` next to gen_vsi.
@@ -449,6 +504,8 @@ def py_type(schema: dict[str, Any] | None, *, optional: bool = False) -> str:
     """
     if schema is None:
         return _maybe_optional("Any", optional)
+    if schema.get("nullable"):
+        optional = True
     ref = schema.get("$ref")
     if ref:
         name, local = ref_tail(ref)
@@ -610,6 +667,7 @@ def emit_class(
     extra_lines: list[str] | None = None,
     nested_classes: list[str] | None = None,
     base: str = "BaseModel",
+    field_types: dict[str, str] | None = None,
 ) -> None:
     """Emit a Pydantic class for *schema*.
 
@@ -636,7 +694,7 @@ def emit_class(
 
     has_fields = False
     name_overrides = FIELD_NAME_OVERRIDES.get(schema_name, {})
-    type_overrides = FIELD_TYPE_OVERRIDES.get(schema_name, {})
+    type_overrides = {**FIELD_TYPE_OVERRIDES.get(schema_name, {}), **(field_types or {})}
 
     for prop_name, prop_schema in props.items():
         has_fields = True
@@ -1035,21 +1093,56 @@ def _event_const_name(event_type: str) -> str:
     return _enum_member_name(event_type)
 
 
-def _extract_inline_props(
-    event_schema: dict[str, Any],
-) -> tuple[dict[str, Any], set[str], str]:
-    """Pull inline properties out of an ``allOf:[WebhookEvent ref, inline]`` schema."""
+def _event_payload_props(
+    event_type: str,
+    schema: dict[str, Any],
+    schemas: dict[str, dict[str, Any]],
+) -> tuple[dict[str, Any], set[str]]:
+    """Collect an event payload's own properties and required set.
+
+    The payload is usually ``allOf: [WebhookEvent ref, inline object]``; the
+    WebhookEvent envelope is the ``Event`` base class, so a ref to it adds
+    nothing. Other refs are followed into ``components.schemas`` and inline
+    parts merged. A payload of any other shape is an error.
+    """
     props: dict[str, Any] = {}
     required: set[str] = set()
-    summary = ""
-    for part in event_schema.get("allOf") or []:
-        if part.get("$ref"):
-            continue
-        for k, v in (part.get("properties") or {}).items():
-            props[k] = v
-        for r in part.get("required") or []:
-            required.add(r)
-    return props, required, summary
+
+    def walk(node: dict[str, Any], top: bool) -> None:
+        ref = node.get("$ref")
+        if ref:
+            name, local = ref_tail(ref)
+            if name == "WebhookEvent":
+                return
+            if not name or not local or name not in schemas:
+                raise GenerationError(
+                    f"webhook {event_type!r}: payload references undefined schema {ref!r}"
+                )
+            walk(schemas[name], False)
+            return
+        if top and not node.get("allOf") and not node.get("properties"):
+            raise GenerationError(
+                f"webhook {event_type!r}: payload is neither allOf, a $ref nor an object with properties"
+            )
+        for part in node.get("allOf") or []:
+            walk(part, False)
+        for k, v in (node.get("properties") or {}).items():
+            props.setdefault(k, v)
+        required.update(node.get("required") or [])
+
+    walk(schema, True)
+    return props, required
+
+
+def _is_object_with_props(schema: dict[str, Any]) -> bool:
+    return schema.get("type") == "object" and bool(schema.get("properties"))
+
+
+def _nested_field_type(nested: str, is_required: bool, nullable: bool) -> str:
+    # Non-required must be Optional regardless of nullable, or mypy rejects ``T = None``.
+    if is_required and not nullable:
+        return nested
+    return f"Optional[{nested}]"
 
 
 def _emit_nested_event_model(
@@ -1059,19 +1152,34 @@ def _emit_nested_event_model(
     field_name: str,
     schema: dict[str, Any],
 ) -> str:
-    """Emit a nested Pydantic model and return the class name."""
+    """Emit a nested Pydantic model, and any objects nested in it, first."""
     nested_name = parent_name + to_camel(field_name)
+    required = set(schema.get("required") or [])
+    field_types: dict[str, str] = {}
+    for prop_name, prop_schema in (schema.get("properties") or {}).items():
+        if _is_object_with_props(prop_schema):
+            inner = _emit_nested_event_model(
+                e, parent_name=nested_name, field_name=prop_name, schema=prop_schema
+            )
+            field_types[prop_name] = _nested_field_type(
+                inner, prop_name in required, bool(prop_schema.get("nullable"))
+            )
     emit_class(
         e,
         class_name_=nested_name,
         schema=schema,
         schema_name=nested_name,  # no overrides at this depth
+        field_types=field_types,
     )
     return nested_name
 
 
-def gen_events(webhooks: dict[str, dict[str, Any]]) -> str:
-    """Emit ``_events.py``: base Event + one class per x-webhooks entry + parse_event."""
+def gen_events(
+    webhooks: dict[str, dict[str, Any]],
+    schemas: dict[str, dict[str, Any]] | None = None,
+) -> str:
+    """Emit ``_events.py``: base Event + one class per webhook + parse_event."""
+    schemas = schemas or {}
     e = Emitter()
     e.add_pydantic("BaseModel", "ConfigDict", "Field")
     e.add_typing("Any", "Optional")
@@ -1106,21 +1214,22 @@ def gen_events(webhooks: dict[str, dict[str, Any]]) -> str:
     event_classes: list[tuple[str, str]] = []  # (wire_type, class_name)
 
     for event_type, item in webhooks.items():
-        op = item.get("post") or {}
-        body = op.get("requestBody") or {}
-        media = (body.get("content") or {}).get("application/json") or {}
+        op = item.get("post")
+        if not op or not op.get("requestBody"):
+            raise GenerationError(f"webhook {event_type!r}: no POST requestBody")
+        media = (op["requestBody"].get("content") or {}).get("application/json") or {}
         schema = media.get("schema")
         if not schema:
-            continue
+            raise GenerationError(f"webhook {event_type!r}: no application/json schema")
 
-        props, required, _ = _extract_inline_props(schema)
+        props, required = _event_payload_props(event_type, schema, schemas)
         cls_name = _event_class_name(event_type)
         summary = (op.get("summary") or "").strip()
         description = f"Fired when: {summary[:1].lower() + summary[1:]}" if summary else cls_name
 
         # Materialize nested object fields as their own classes first.
         for prop_name, prop_schema in props.items():
-            if prop_schema.get("type") == "object" and prop_schema.get("properties"):
+            if _is_object_with_props(prop_schema):
                 _emit_nested_event_model(
                     e,
                     parent_name=cls_name,
@@ -1140,25 +1249,10 @@ def gen_events(webhooks: dict[str, dict[str, Any]]) -> str:
         for prop_name, prop_schema in props.items():
             is_req = prop_name in required
             py_name = _safe_py_name(snake(prop_name))
-            if prop_schema.get("type") == "object" and prop_schema.get("properties"):
+            if _is_object_with_props(prop_schema):
                 nested = cls_name + to_camel(prop_name)
-                # Three cases for nested-object fields:
-                #   required + non-nullable  → bare type, no default
-                #   required + nullable      → Optional[type], no default
-                #   not required             → Optional[type], default None
-                # The non-required branch must be Optional regardless of
-                # ``nullable``, otherwise mypy sees ``T = None`` as an error.
-                if is_req and not prop_schema.get("nullable"):
-                    type_str = nested
-                    default = ""
-                elif is_req and prop_schema.get("nullable"):
-                    type_str = f"Optional[{nested}]"
-                    default = ""
-                    e.add_typing("Optional")
-                else:
-                    type_str = f"Optional[{nested}]"
-                    default = " = None"
-                    e.add_typing("Optional")
+                type_str = _nested_field_type(nested, is_req, bool(prop_schema.get("nullable")))
+                default = "" if is_req else " = None"
             else:
                 type_str = py_type(prop_schema, optional=not is_req)
                 default = _field_default(prop_name, py_name, is_req, type_str)
@@ -1325,23 +1419,23 @@ def _build_py_path(path: str, recv: str, op_id: str = "") -> str:
     return _PATH_PARAM_RE.sub(lambda m: _arg(m.group(1)), path)
 
 
-def _resolve_request_type(op_id: str, op: dict[str, Any]) -> str:
+def _resolve_request_type(op_id: str, op: dict[str, Any], where: str = "") -> str:
     if op_id in REQUEST_TYPE_OVERRIDES:
         return REQUEST_TYPE_OVERRIDES[op_id]
     body = op.get("requestBody")
     if not body:
         return ""
-    schema = (body.get("content") or {}).get("application/json", {}).get("schema") or {}
-    ref = schema.get("$ref")
-    if not ref:
-        return ""
-    name, local = ref_tail(ref)
+    schema = ((body.get("content") or {}).get("application/json") or {}).get("schema") or {}
+    name, local = ref_tail(schema.get("$ref") or "")
     if not name or not local:
-        return ""
+        raise GenerationError(
+            f"{where or op_id}: request body is not a $ref to a component schema; "
+            "add a REQUEST_TYPE_OVERRIDES entry"
+        )
     return class_name(name)
 
 
-def _resolve_response_type(op_id: str, op: dict[str, Any]) -> tuple[str, bool]:
+def _resolve_response_type(op_id: str, op: dict[str, Any], where: str = "") -> tuple[str, bool]:
     """Return ``(type_name, is_list)`` for the operation's success response."""
     if op_id in RESPONSE_TYPE_OVERRIDES:
         return RESPONSE_TYPE_OVERRIDES[op_id], False
@@ -1366,32 +1460,55 @@ def _resolve_response_type(op_id: str, op: dict[str, Any]) -> tuple[str, bool]:
             name, local = ref_tail(ref)
             if name and local:
                 return class_name(name), False
-        return "StatusResponse", False
+        raise GenerationError(
+            f"{where or op_id}: {code} response is not a $ref (or array of $ref) to a "
+            "component schema; add a RESPONSE_TYPE_OVERRIDES entry"
+        )
     return "StatusResponse", False
 
 
 def extract_operations(paths: dict[str, dict[str, Any]]) -> list[OpInfo]:
-    """Walk ``paths`` and return ops grouped/typed per :data:`TAG_FILE`."""
+    """Walk ``paths`` and return ops grouped/typed per :data:`TAG_FILE`.
+
+    Every operation is generated, skipped by name (SKIP_OPERATIONS) or tag
+    (IGNORED_TAGS), or raises :class:`GenerationError` — never dropped silently.
+    """
     ops: list[OpInfo] = []
     verb_order = ("get", "post", "put", "patch", "delete")
     for path, item in paths.items():
+        for verb in UNMODELLED_METHODS:
+            if verb in item:
+                raise GenerationError(
+                    f"{path}: {verb.upper()} operations are not supported by the generator"
+                )
         for verb in verb_order:
             op = item.get(verb)
             if not op:
                 continue
             op_id = op.get("operationId") or ""
-            if not op_id or op_id in SKIP_OPERATIONS:
+            where = f"{verb.upper()} {path} ({op_id})"
+            if not op_id:
+                raise GenerationError(f"{where}: no operationId")
+            if op_id in SKIP_OPERATIONS:
                 continue
             tags = op.get("tags") or []
-            if not tags or tags[0] not in TAG_FILE:
+            if not tags:
+                raise GenerationError(
+                    f"{where}: no tags; add one routed by TAG_FILE or list it in SKIP_OPERATIONS"
+                )
+            if tags[0] in IGNORED_TAGS:
                 continue
+            if tags[0] not in TAG_FILE:
+                raise GenerationError(
+                    f"{where}: tag {tags[0]!r} is neither in TAG_FILE nor in IGNORED_TAGS"
+                )
             params = _extract_path_params(path)
             recv, rest = _resource_scope(path, params)
             if op_id in FORCE_CLIENT_RECEIVER:
                 recv = "Client"
                 rest = list(params)
-            req_type = _resolve_request_type(op_id, op)
-            resp_type, resp_slice = _resolve_response_type(op_id, op)
+            req_type = _resolve_request_type(op_id, op, where)
+            resp_type, resp_slice = _resolve_response_type(op_id, op, where)
             ops.append(
                 OpInfo(
                     operation_id=op_id,
@@ -1957,22 +2074,158 @@ def write(path: Path, contents: str) -> None:
     print(f"wrote {path}", file=sys.stderr)
 
 
-def main() -> int:
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--openapi", required=True, type=Path, help="path to openapi.yaml")
-    p.add_argument("--asyncapi", type=Path, default=None, help="path to asyncapi.yaml (optional)")
-    p.add_argument("--out", required=True, type=Path, help="output directory")
-    args = p.parse_args()
+# ── Spec checks ───────────────────────────────────────────────────────────────
+#
+# The override tables above are keyed by operationId, schema and property
+# names. When the spec renames or removes one, its entry stops matching and the
+# generated API changes shape without any error (a method silently loses its
+# name override, a field its Optional type). override_problems reports every
+# such orphan, and generation stops on any of them.
 
-    out: Path = args.out
-    out.mkdir(parents=True, exist_ok=True)
 
-    openapi = load_yaml(args.openapi)
+def check_version(kind: str, version: Any, major: str, minors: tuple[str, ...]) -> None:
+    parts = str(version or "").split(".")
+    if len(parts) < 2 or parts[0] != major or parts[1] not in minors:
+        raise GenerationError(
+            f"{kind} version {version!r} is not supported (want {major}.{{{','.join(minors)}}}); "
+            "teach tools/generate.py the new format first"
+        )
+
+
+def spec_webhooks(openapi: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Event payloads: 3.1's native ``webhooks`` or the 3.0 ``x-webhooks``."""
+    native, ext = openapi.get("webhooks"), openapi.get("x-webhooks")
+    if native and ext:
+        raise GenerationError("spec has both webhooks and x-webhooks; expected one")
+    webhooks = native or ext
+    if not webhooks:
+        raise GenerationError(
+            "spec has no webhooks (or x-webhooks); refusing to emit an empty _events.py"
+        )
+    return dict(webhooks)
+
+
+def _operations(openapi: dict[str, Any]) -> dict[str, tuple[str, dict[str, Any]]]:
+    out: dict[str, tuple[str, dict[str, Any]]] = {}
+    for path, item in (openapi.get("paths") or {}).items():
+        for verb in ("get", "post", "put", "patch", "delete"):
+            op = item.get(verb)
+            if op and op.get("operationId"):
+                out[op["operationId"]] = (path, op)
+    return out
+
+
+def _schema_has_prop(schema: dict[str, Any], prop: str, schemas: dict[str, Any]) -> bool:
+    if prop in (schema.get("properties") or {}):
+        return True
+    for part in schema.get("allOf") or []:
+        name, local = ref_tail(part.get("$ref") or "")
+        target = schemas.get(name) if name and local else part
+        if target and _schema_has_prop(target, prop, schemas):
+            return True
+    return False
+
+
+def override_problems(openapi: dict[str, Any]) -> list[str]:
+    ops = _operations(openapi)
+    schemas = (openapi.get("components") or {}).get("schemas") or {}
+    problems: list[str] = []
+
+    op_tables: dict[str, Any] = {
+        "METHOD_NAME_OVERRIDES": METHOD_NAME_OVERRIDES,
+        "RESPONSE_TYPE_OVERRIDES": RESPONSE_TYPE_OVERRIDES,
+        "REQUEST_TYPE_OVERRIDES": REQUEST_TYPE_OVERRIDES,
+        "SKIP_OPERATIONS": SKIP_OPERATIONS,
+        "FORCE_CLIENT_RECEIVER": FORCE_CLIENT_RECEIVER,
+        "PATH_ESCAPE_PARAMS": PATH_ESCAPE_PARAMS,
+    }
+    for table, keys in op_tables.items():
+        for op_id in sorted(keys):
+            if op_id not in ops:
+                problems.append(f"{table}[{op_id!r}]: no operation with that operationId")
+    for op_id, params in PATH_ESCAPE_PARAMS.items():
+        if op_id in ops:
+            path = ops[op_id][0]
+            problems += [
+                f"PATH_ESCAPE_PARAMS[{op_id!r}]: {path} has no {{{p}}}"
+                for p in params
+                if f"{{{p}}}" not in path
+            ]
+
+    prop_tables: dict[str, dict[str, Any]] = {
+        "FIELD_NAME_OVERRIDES": FIELD_NAME_OVERRIDES,
+        "FIELD_TYPE_OVERRIDES": FIELD_TYPE_OVERRIDES,
+        "ENUM_TYPE_REFS": ENUM_TYPE_REFS,
+    }
+    for table, by_schema in prop_tables.items():
+        for schema_name, props in by_schema.items():
+            if schema_name not in schemas:
+                problems.append(f"{table}[{schema_name!r}]: no such schema")
+                continue
+            for prop in props:
+                # ICECandidateInit.usernameFragment is added on purpose.
+                if table == "FIELD_TYPE_OVERRIDES" and schema_name == "ICECandidateInit":
+                    continue
+                if not _schema_has_prop(schemas[schema_name], prop, schemas):
+                    problems.append(
+                        f"{table}[{schema_name!r}][{prop!r}]: schema has no such property"
+                    )
+    for table, names in (
+        ("TYPE_RENAMES", TYPE_RENAMES),
+        ("SCHEMAS_EMITTED_ELSEWHERE", SCHEMAS_EMITTED_ELSEWHERE),
+    ):
+        problems += [f"{table}[{n!r}]: no such schema" for n in names if n not in schemas]
+
+    used_tags = {
+        (op.get("tags") or [""])[0]
+        for op_id, (_, op) in ops.items()
+        if op_id not in SKIP_OPERATIONS
+    }
+    for table, tags in (("TAG_FILE", TAG_FILE), ("IGNORED_TAGS", IGNORED_TAGS)):
+        problems += [
+            f"{table}[{t!r}]: no operation carries that tag" for t in tags if t not in used_tags
+        ]
+
+    leg = schemas.get("Leg") or {}
+    for prop in ("type", "state"):
+        if not ((leg.get("properties") or {}).get(prop) or {}).get("enum"):
+            problems.append(
+                f"schema Leg: property {prop!r} must carry an enum (LegType/LegState are built from it)"
+            )
+    event_types = set((schemas.get("WebhookEventType") or {}).get("enum") or [])
+    if not event_types:
+        problems.append("schema WebhookEventType must carry an enum of event names")
+    else:
+        hooks = (openapi.get("webhooks") or {}) | (openapi.get("x-webhooks") or {})
+        problems += [
+            f"webhook {n!r} is missing from the WebhookEventType enum"
+            for n in hooks
+            if n not in event_types
+        ]
+    return sorted(problems)
+
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+
+
+def generate(openapi_path: Path, asyncapi_path: Path | None, out: Path) -> None:
+    """Generate every file into *out*. Writes nothing unless the whole spec was understood."""
+    UNSUPPORTED_SCHEMAS.clear()
+    _REQUEST_CLASS_NAMES.clear()
+    _REQUEST_CLASS_NAMES.add("ICECandidateInit")
+    _VSI_CLASS_NAMES.clear()
+
+    openapi = load_yaml(openapi_path)
+    check_version("openapi", openapi.get("openapi"), "3", ("0", "1"))
+    problems = override_problems(openapi)
+    if problems:
+        raise GenerationError(
+            "tools/generate.py tables are out of step with openapi.yaml:\n  "
+            + "\n  ".join(problems)
+        )
     schemas: dict[str, dict[str, Any]] = (openapi.get("components") or {}).get("schemas") or {}
     paths: dict[str, dict[str, Any]] = openapi.get("paths") or {}
-    webhooks: dict[str, dict[str, Any]] = openapi.get("webhooks") or openapi.get("x-webhooks") or {}
-    if not webhooks:
-        sys.exit(f"{args.openapi}: no webhooks found; refusing to emit an empty _events.py")
+    webhooks = spec_webhooks(openapi)
 
     # Every class _requests.py declares, so _model_module routes references to
     # it (rather than to _models) — the counterpart of gen_requests' loop.
@@ -1982,37 +2235,60 @@ def main() -> int:
 
     async_defined: set[str] = set()
     async_spec: dict[str, Any] | None = None
-    if args.asyncapi is not None:
-        async_spec = load_yaml(args.asyncapi)
+    if asyncapi_path is not None:
+        async_spec = load_yaml(asyncapi_path)
+        check_version("asyncapi", async_spec.get("asyncapi"), "3", ("0", "1"))
         async_defined = set((async_spec.get("components") or {}).get("schemas") or {})
         # Record which class names _vsi.py will emit so _model_module can route
         # HTTP method files' imports (e.g. PlaybackStartResult) to _vsi. Mirrors
         # the ``locally_emitted`` set computed in gen_vsi.
         _VSI_CLASS_NAMES.update(class_name(n) for n in async_defined if not _vsi_skip(n, schemas))
 
-    placeholders = spec_placeholders(openapi, schemas, async_defined)
-    write(out / "_models.py", gen_models(schemas, placeholders))
-    write(out / "_requests.py", gen_requests(schemas))
-    write(out / "_responses.py", gen_responses(schemas))
-    write(out / "_events.py", gen_events(webhooks))
+    handled = tuple(f".components.schemas.{n}" for n in SCHEMAS_EMITTED_ELSEWHERE)
+    for where in UNSUPPORTED_SCHEMAS:
+        loc = where.split(":", 1)[0]
+        if any(loc.endswith(h) or h + "." in loc for h in handled):
+            continue
+        print(f"warning: {where} has no single Python type; generated as Any", file=sys.stderr)
 
-    # M4: paths → _legs / _rooms / _webrtc.
+    placeholders = spec_placeholders(openapi, schemas, async_defined)
+    files: dict[str, str] = {
+        "_models.py": gen_models(schemas, placeholders),
+        "_requests.py": gen_requests(schemas),
+        "_responses.py": gen_responses(schemas),
+        "_events.py": gen_events(webhooks, schemas),
+    }
     ops = extract_operations(paths)
     for tag, filename in TAG_FILE.items():
-        tag_ops = [o for o in ops if o.tag == tag]
-        write(out / filename, gen_methods_for_tag(tag, tag_ops))
-
-    # M5: VSI command methods (and payload/result models) from asyncapi.yaml.
+        files[filename] = gen_methods_for_tag(tag, [o for o in ops if o.tag == tag])
     if async_spec is not None:
-        write(out / "_vsi.py", gen_vsi(async_spec, schemas))
-    else:
-        target = out / "_vsi.py"
-        if not target.exists():
-            target.write_text(
-                GENERATED_HEADER + "# placeholder — no asyncapi.yaml supplied.\n",
-                encoding="utf-8",
-            )
+        files["_vsi.py"] = gen_vsi(async_spec, schemas)
+    elif not (out / "_vsi.py").exists():
+        files["_vsi.py"] = GENERATED_HEADER + "# placeholder — no asyncapi.yaml supplied.\n"
 
+    out.mkdir(parents=True, exist_ok=True)
+    for name in sorted(files):
+        write(out / name, files[name])
+
+
+def generated_files() -> list[str]:
+    """Every file :func:`generate` writes (with an asyncapi spec)."""
+    return sorted(
+        {"_models.py", "_requests.py", "_responses.py", "_events.py", "_vsi.py", *TAG_FILE.values()}
+    )
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--openapi", required=True, type=Path, help="path to openapi.yaml")
+    p.add_argument("--asyncapi", type=Path, default=None, help="path to asyncapi.yaml (optional)")
+    p.add_argument("--out", required=True, type=Path, help="output directory")
+    args = p.parse_args()
+    try:
+        generate(args.openapi, args.asyncapi, args.out)
+    except GenerationError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 

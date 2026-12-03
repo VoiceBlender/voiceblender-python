@@ -238,7 +238,7 @@ class CreateLegRequest(BaseModel):
     # On-the-wire PCM sample encoding for websocket legs. v1 only supports `s16le`.
     sample_format: str | None = None
     # LiveKit room join parameters (only used when type=livekit_room).
-    livekit: Any = None
+    livekit: LiveKitParams | None = None
 
 
 class CreateRoomBridgeRequest(BaseModel):
@@ -285,9 +285,9 @@ class CreateTrunkRequest(BaseModel):
     # SDES-SRTP policy for calls through this trunk, in both directions: outbound calls placed through it (by trunk_id or by from) and inbound calls it claims. Takes the SIP_SRTP values and replaces SIP_SRTP for those calls, stricter or looser: required makes every call through the trunk SRTP, disabled keeps it plain RTP even when SIP_SRTP is required. Omit to follow SIP_SRTP. Inbound calls are claimed by source address, which can be forged over UDP; a trunk that relaxes the server policy should use TLS.
     srtp: str | None = None
     # Required when type == "sip_register". Configures the outbound REGISTER (registrar URI, AOR, digest credentials, expiry).
-    sip_register: Any = None
+    sip_register: SIPRegisterTrunkSpec | None = None
     # Required when type == "ip_ip". Configures static peering with a fixed upstream (peer URI, optional digest credentials, inbound source addresses, OPTIONS health check).
-    ip_ip: Any = None
+    ip_ip: IPIPTrunkSpec | None = None
 
 
 class DTMFRequest(BaseModel):
@@ -879,7 +879,7 @@ class LiveKitParams(BaseModel):
     # Display name for the participant; surfaces in LK Room UIs.
     participant_name: str | None = None
     # LiveKit grant flags. Nil pointers default to publish=true, subscribe=true, data=false, admin=false.
-    permissions: Any = None
+    permissions: LiveKitPermissions | None = None
     # Go duration string (e.g. "30m", "6h"). Used only when minting. Defaults to LIVEKIT_DEFAULT_TOKEN_TTL (6h).
     token_ttl: str | None = None
     # Override LIVEKIT_OPUS_BITRATE for this leg. 6000..510000.
@@ -1123,8 +1123,8 @@ class TrunkView(BaseModel):
     last_error: str | None = None
     srtp: str | None = None
     created_at: str
-    sip_register: Any = None
-    ip_ip: Any = None
+    sip_register: SIPRegisterTrunkView | None = None
+    ip_ip: IPIPTrunkView | None = None
 
 
 class TrunksListResponse(BaseModel):

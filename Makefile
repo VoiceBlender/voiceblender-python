@@ -16,8 +16,10 @@ PY ?= python3
 .PHONY: generate lint format typecheck test check build package release-check publish publish-test install-dev install-hooks clean
 
 # generate reads openapi.yaml + asyncapi.yaml and rewrites the generated files
-# (_models.py, _requests.py, _responses.py, _events.py, _legs.py, _rooms.py,
-# _webrtc.py, _vsi.py). Run this whenever either spec changes.
+# (_models.py, _requests.py, _responses.py, _events.py, _vsi.py and one method
+# module per routed tag: _legs.py, _rooms.py, ...). Run this whenever either
+# spec changes. The generator writes nothing when the spec has drifted from its
+# override tables or uses a construct it cannot read.
 generate:
 	$(PY) tools/generate.py --openapi $(OPENAPI) --asyncapi $(ASYNCAPI) --out src/voiceblender
 	ruff format src/voiceblender

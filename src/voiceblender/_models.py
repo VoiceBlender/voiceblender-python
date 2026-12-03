@@ -153,6 +153,8 @@ class Leg(BaseModel):
     custom_data: Any = None
     # The ingress audio filter chain that actually runs for this leg, after applying the server default and dropping any filter whose backing resource is unavailable. Absent when no processing is applied. Compare with the `filters` sent at creation to see what was dropped.
     filters: list[FilterSpec] | None = None
+    # SIP Call-ID of the leg's INVITE, present on SIP, inbound SIPREC and WhatsApp legs. On the SIP and WhatsApp legs VoiceBlender dials it equals `id`.
+    sip_call_id: str | None = None
 
     _client: Client | None = PrivateAttr(default=None)
 

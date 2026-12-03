@@ -115,6 +115,7 @@ module = [
     "voiceblender._webrtc",
     "voiceblender._trunks",
     "voiceblender._registrations",
+    "voiceblender._instance",
     "voiceblender._vsi",
 ]
 disable_error_code = [

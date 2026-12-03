@@ -69,6 +69,16 @@ make check      # lint + typecheck + test
 `make install-dev` (or `make install-hooks`) enables the pre-commit hook in
 `.githooks/`, which runs `make check` before every commit.
 
+The generator stops without writing anything when it meets something it cannot
+map faithfully: an operation whose tag no output file covers, an override for
+an operationId or property the spec no longer has, a webhook payload it cannot
+read, or a spec version it was not written for. Fix the tables in
+`tools/generate.py` (or the spec) rather than working around the error. A new
+method module (a tag added to `TAG_FILE`) must also be imported in
+`src/voiceblender/__init__.py` and listed in the mypy overrides in
+`pyproject.toml`; `make test` checks both, and fails when a committed generated
+file differs from a fresh generation.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
