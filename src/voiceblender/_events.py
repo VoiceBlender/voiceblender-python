@@ -47,6 +47,8 @@ class LegRingingEvent(Event):
     source_address: str | None = None
     authenticated: bool | None = None
     auth_username: str | None = None
+    # SIP Call-ID of the INVITE. On SIP and WhatsApp legs VoiceBlender dials, it equals `leg_id`
+    sip_call_id: str | None = None
 
 
 class LegEarlyMediaEvent(Event):
@@ -86,6 +88,21 @@ class LegDisconnectedEventCdr(BaseModel):
     duration_answered: float
 
 
+class LegDisconnectedEventQualityOutbound(BaseModel):
+    """The audio this server sent, as the peer described it in its RTCP receiver reports. Present only on SIP legs that negotiated RTCP multiplexing (a=rtcp-mux) and whose peer sent at least one report on our stream"""
+
+    model_config = ConfigDict(populate_by_name=True, extra="ignore")
+
+    # RTP packets this server sent on the stream
+    rtp_packets_sent: int
+    # Cumulative packets the peer reported lost
+    rtp_packets_lost: int
+    # Inter-arrival jitter the peer measured on our stream, in milliseconds
+    rtp_jitter_ms: float
+    # Round-trip time from the peer's echo of our last sender report (RFC 3550 §6.4.1). Omitted when the peer never echoed one
+    rtt_ms: float | None = None
+
+
 class LegDisconnectedEventQuality(BaseModel):
     """RTP quality metrics. Omitted for WebRTC legs or unanswered legs with no media."""
 
@@ -100,7 +117,7 @@ class LegDisconnectedEventQuality(BaseModel):
     # Inter-arrival jitter in milliseconds (RFC 3550 §A.8)
     rtp_jitter_ms: float
     # The audio this server sent, as the peer described it in its RTCP receiver reports. Present only on SIP legs that negotiated RTCP multiplexing (a=rtcp-mux) and whose peer sent at least one report on our stream
-    outbound: dict[str, Any] | None = None
+    outbound: LegDisconnectedEventQualityOutbound | None = None
 
 
 class LegDisconnectedEvent(Event):
@@ -111,6 +128,8 @@ class LegDisconnectedEvent(Event):
     # Leg identifier
     leg_id: str | None = None
     app_id: str | None = None
+    # SIP Call-ID of the leg's INVITE, present on SIP, inbound SIPREC and WhatsApp legs. On the SIP and WhatsApp legs VoiceBlender dials it equals `leg_id`
+    sip_call_id: str | None = None
     cdr: LegDisconnectedEventCdr | None = None
     # RTP quality metrics. Omitted for WebRTC legs or unanswered legs with no media.
     quality: LegDisconnectedEventQuality | None = None
